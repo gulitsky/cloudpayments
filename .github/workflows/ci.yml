@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Новый пуш в ветку делает идущий прогон бессмысленным.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # .rustfmt.toml включает unstable_features, которые понимает только
+      # ночной rustfmt. Больше nightly в сборке нигде не нужен.
+      - name: Install nightly rustfmt
+        run: rustup toolchain install nightly --profile minimal --component rustfmt
+
+      - run: cargo +nightly fmt --check
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      # .cargo/config.toml линкует mold на Linux — и здесь, и локально.
+      - name: Install mold
+        run: sudo apt-get update -qq && sudo apt-get install -y mold
+
+      # rust-toolchain.toml закрепляет версию и компоненты; эта команда
+      # заставляет rustup их скачать.
+      - run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install mold
+        run: sudo apt-get update -qq && sudo apt-get install -y mold
+
+      - run: rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # nextest запускает каждый тест в своём процессе: зависший тест не
+      # утянет за собой остальные.
+      - uses: taiki-e/install-action@51c268ee29348c1f87ff4ce6500d09caad05a999 # nextest
+
+      - name: Tests
+        run: cargo nextest run --all-targets
+
+      # nextest не запускает доктесты, а пример в документации крейта —
+      # доктест.
+      - name: Doctests
+        run: cargo test --doc
+
+  # Закреплённый тулчейн и есть минимальная поддерживаемая версия, так что
+  # проверка — сама сборка. Более новой здесь нет.
+  lockfile:
+    name: Lockfile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - run: rustup show active-toolchain
+
+      - name: Cargo.lock is up to date
+        run: cargo metadata --locked --format-version 1 > /dev/null

@@ -1,0 +1,81 @@
+name: Release
+
+# Публикация необратима: версию на crates.io можно отозвать (yank), но не
+# заменить. Поэтому запускает её только тег, отправленный вручную.
+on:
+  push:
+    tags: ["v*"]
+
+env:
+  CARGO_TERM_COLOR: always
+
+# Сторонний код (build-скрипты зависимостей, экшены) работает только с
+# токеном на чтение; запись в репозиторий есть лишь у шага с `gh release`.
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      # Вся история: нужна для проверки, что тег стоит на коммите из main.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: The tagged commit is on main
+        run: git merge-base --is-ancestor "$GITHUB_SHA" origin/main
+
+      - name: Install mold
+        run: sudo apt-get update -qq && sudo apt-get install -y mold
+
+      - run: rustup show active-toolchain
+
+      - name: The tag matches the version in Cargo.toml
+        run: |
+          tagged="${GITHUB_REF_NAME#v}"
+          declared="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+
+          if [ "$tagged" != "$declared" ]; then
+            echo "tag v$tagged does not match Cargo.toml $declared" >&2
+            exit 1
+          fi
+
+      # Те же тесты, что в CI, на том самом коммите, который публикуется.
+      - uses: taiki-e/install-action@51c268ee29348c1f87ff4ce6500d09caad05a999 # nextest
+      - run: cargo nextest run --all-targets --locked
+      - run: cargo test --doc --locked
+
+  publish:
+    name: Publish
+    needs: test
+    runs-on: ubuntu-latest
+
+    # CARGO_REGISTRY_TOKEN задаётся в этом окружении; добавьте в него
+    # ревьюеров, если релиз должен требовать одобрения.
+    environment: crates-io
+
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install mold
+        run: sudo apt-get update -qq && sudo apt-get install -y mold
+
+      - run: rustup show active-toolchain
+
+      - name: Publish to crates.io
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --locked
+
+  release:
+    name: Release notes
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag
