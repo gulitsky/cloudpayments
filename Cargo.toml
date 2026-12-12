@@ -1,9 +1,9 @@
 [package]
 name = "cloudpayments"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.100.1"
-description = "Клиент API CloudPayments: ссылки на оплату, подписки, проверка подписи уведомлений"
+description = "Клиент API CloudPayments: ссылки на оплату, проверка платежей, возвраты, подписки, проверка подписи уведомлений"
 keywords = ["cloudpayments", "payments", "acquiring", "subscriptions", "russia"]
 categories = ["api-bindings", "web-programming::http-client"]
 license = "MIT"

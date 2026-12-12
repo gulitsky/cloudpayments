@@ -51,6 +51,22 @@ let url = client
 ответ с иной ссылкой — ошибка `Error::NoPaymentUrl`. Константу удобно
 вписать в `form-action` Content Security Policy.
 
+## Разовые покупки
+
+```rust
+// Из уведомления Pay (после verify): сверить платёж до выдачи покупки.
+let payment = client.payment(transaction_id).await?;
+if payment.status == PaymentStatus::Completed && payment.invoice_id.as_deref() == Some("order-17") {
+    // выдать покупку
+}
+
+// Возврат 100,50 ₽: с тем же ключом повтор после таймаута не вернёт деньги дважды.
+let refund_id = client.refund(transaction_id, 10_050, "refund-order-17").await?;
+```
+
+`request_id` уходит заголовком `X-Request-ID`: CloudPayments помнит его час.
+Платежи старше года не возвращаются.
+
 ## Подписки
 
 ```rust

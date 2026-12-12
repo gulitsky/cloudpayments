@@ -10,8 +10,8 @@ use axum::{
 
 use super::*;
 
-/// Что пришло на поддельный API: путь и тело каждого запроса.
-type Seen = Arc<Mutex<Vec<(String, String)>>>;
+/// Что пришло на поддельный API: путь, тело и `X-Request-ID` каждого запроса.
+type Seen = Arc<Mutex<Vec<(String, String, Option<String>)>>>;
 
 /// API CloudPayments: отвечает `answer` и запоминает путь и тело.
 async fn server(answer: &'static str) -> (Client, Seen) {
@@ -34,6 +34,10 @@ async fn server(answer: &'static str) -> (Client, Seen) {
                 seen.lock().expect("lock").push((
                     uri.path().to_owned(),
                     String::from_utf8_lossy(&body).into_owned(),
+                    headers
+                        .get("x-request-id")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
                 ));
                 ([(header::CONTENT_TYPE, "application/json")], answer).into_response()
             },
@@ -74,7 +78,7 @@ async fn create_order() {
 
     assert_eq!(url.as_str(), "https://orders.cloudpayments.ru/d/gAS");
     let seen = seen.lock().expect("lock");
-    let (path, body) = &seen[0];
+    let (path, body, _) = &seen[0];
     assert_eq!(path, "/orders/create");
     assert!(body.contains(r#""Amount":9490.00"#), "{body}");
     assert!(
@@ -163,9 +167,62 @@ async fn find_and_cancel_subscriptions() {
     client.cancel_subscription("sc_2").await.expect("отмена");
     let seen = seen.lock().expect("lock");
     assert_eq!(*seen, [
-        ("/subscriptions/find".into(), r#"{"accountId":"42"}"#.into()),
-        ("/subscriptions/cancel".into(), r#"{"Id":"sc_2"}"#.into()),
+        (
+            "/subscriptions/find".into(),
+            r#"{"accountId":"42"}"#.into(),
+            None
+        ),
+        (
+            "/subscriptions/cancel".into(),
+            r#"{"Id":"sc_2"}"#.into(),
+            None
+        ),
     ]);
+}
+
+#[tokio::test]
+async fn get_payment() {
+    let (client, seen) = server(
+        r#"{"Model":{"TransactionId":504,"Amount":990.05,"Currency":"RUB","InvoiceId":"cs-7",
+            "AccountId":"42","Status":"Completed","StatusCode":3,"Refunded":false,
+            "TestMode":true},"Success":true,"Message":null}"#,
+    )
+    .await;
+
+    let payment = client.payment(504).await.expect("платёж");
+    assert_eq!(payment.transaction_id, 504);
+    assert_eq!(payment.status, PaymentStatus::Completed);
+    assert_eq!(payment.amount, Some(990.05));
+    assert_eq!(payment.invoice_id.as_deref(), Some("cs-7"));
+    assert!(payment.test_mode && !payment.refunded);
+    assert_eq!(
+        seen.lock().expect("lock")[0],
+        (
+            "/payments/get".into(),
+            r#"{"TransactionId":504}"#.into(),
+            None
+        )
+    );
+}
+
+#[tokio::test]
+async fn refund_is_idempotent_by_request_id() {
+    let (client, seen) =
+        server(r#"{"Model":{"TransactionId":568},"Success":true,"Message":null}"#).await;
+
+    let refund = client
+        .refund(455, 10_050, "refund-cs-7")
+        .await
+        .expect("возврат");
+    assert_eq!(refund, 568);
+    assert_eq!(
+        seen.lock().expect("lock")[0],
+        (
+            "/payments/refund".into(),
+            r#"{"TransactionId":455,"Amount":100.50}"#.into(),
+            Some("refund-cs-7".into())
+        )
+    );
 }
 
 #[tokio::test]

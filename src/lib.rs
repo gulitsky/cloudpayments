@@ -144,6 +144,51 @@ impl Subscription {
     }
 }
 
+/// Платёж (транзакция).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Payment {
+    /// Номер транзакции: его несут уведомления, по нему делается возврат.
+    pub transaction_id: u64,
+    /// Состояние платежа.
+    pub status: PaymentStatus,
+    /// Сумма в валюте платежа, рубли дробью.
+    #[serde(default)]
+    pub amount: Option<f64>,
+    /// Наш номер заказа из [`Order::invoice_id`].
+    #[serde(default)]
+    pub invoice_id: Option<String>,
+    /// Наш идентификатор пользователя из [`Order::account_id`].
+    #[serde(default)]
+    pub account_id: Option<String>,
+    /// Был ли по платежу возврат, полный или частичный.
+    #[serde(default)]
+    pub refunded: bool,
+    /// Тестовый платёж: деньги не списаны.
+    #[serde(default)]
+    pub test_mode: bool,
+}
+
+/// Состояние платежа.
+/// Источник: <https://developers.cloudpayments.ru/#statusy-operatsiy>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[non_exhaustive]
+pub enum PaymentStatus {
+    /// Ждёт результата 3-D Secure.
+    AwaitingAuthentication,
+    /// Авторизован, ещё не подтверждён: только при двухстадийной оплате.
+    Authorized,
+    /// Оплачен: деньги списаны.
+    Completed,
+    /// Отменён.
+    Cancelled,
+    /// Отклонён: например, не хватило денег.
+    Declined,
+    /// Состояние, которого не было в документации на момент написания.
+    #[serde(other)]
+    Unknown,
+}
+
 /// Ошибка вызова API. Секретов не несёт: ни ключа, ни тела запроса.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -294,14 +339,8 @@ impl Client {
         {
             return Err(Error::InvalidRecurrent);
         }
-        let amount = format!(
-            "{}.{:02}",
-            order.amount_kopecks / 100,
-            order.amount_kopecks % 100
-        );
         let request = Request {
-            amount: RawValue::from_string(amount)
-                .unwrap_or_else(|_| unreachable!("digits with a dot are a JSON number")),
+            amount: rubles(order.amount_kopecks),
             currency: "RUB",
             description: &order.description,
             email: order.email.as_deref(),
@@ -319,7 +358,7 @@ impl Client {
             }),
         };
 
-        let model: Option<Model> = self.call(METHOD, "orders/create", &request).await?;
+        let model: Option<Model> = self.call(METHOD, "orders/create", &request, None).await?;
         model
             .and_then(|model| model.url)
             // Иной источник `form-action` страницы не пустит: лучше честная ошибка.
@@ -337,9 +376,12 @@ impl Client {
         }
 
         let subscriptions: Option<Vec<Box<RawValue>>> = self
-            .call("find subscriptions", "subscriptions/find", &Request {
-                account_id,
-            })
+            .call(
+                "find subscriptions",
+                "subscriptions/find",
+                &Request { account_id },
+                None,
+            )
             .await?;
         // Запись неожиданной формы пропускается: одна странная подписка не
         // должна мешать найти и отменить остальные.
@@ -360,11 +402,75 @@ impl Client {
         }
 
         let _: Option<serde::de::IgnoredAny> = self
-            .call("cancel subscription", "subscriptions/cancel", &Request {
-                id,
-            })
+            .call(
+                "cancel subscription",
+                "subscriptions/cancel",
+                &Request { id },
+                None,
+            )
             .await?;
         Ok(())
+    }
+
+    /// Платёж по номеру транзакции из уведомления Pay: сверить сумму,
+    /// заказ и состояние, прежде чем выдать покупку.
+    /// Источник: <https://developers.cloudpayments.ru/#prosmotr-tranzaktsii>
+    pub async fn payment(&self, transaction_id: u64) -> Result<Payment, Error> {
+        #[derive(Serialize)]
+        struct Request {
+            #[serde(rename = "TransactionId")]
+            transaction_id: u64,
+        }
+
+        const METHOD: &str = "get payment";
+        self.call(METHOD, "payments/get", &Request { transaction_id }, None)
+            .await?
+            .ok_or(Error::Decode {
+                method: METHOD,
+                source: serde::de::Error::missing_field("Model"),
+            })
+    }
+
+    /// Вернуть `amount_kopecks` из оплаченного платежа `transaction_id`,
+    /// целиком или частично, и получить номер транзакции возврата.
+    ///
+    /// `request_id` — ключ идемпотентности (`X-Request-ID`): повтор с тем же
+    /// ключом в течение часа не вернёт деньги второй раз. После таймаута
+    /// повторяйте с прежним ключом, новый возврат — с новым, например
+    /// `refund-{номер заказа}`. Платежи старше года не возвращаются.
+    /// Источник: <https://developers.cloudpayments.ru/#vozvrat-deneg>
+    pub async fn refund(
+        &self,
+        transaction_id: u64,
+        amount_kopecks: u64,
+        request_id: &str,
+    ) -> Result<u64, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "PascalCase")]
+        struct Request {
+            transaction_id: u64,
+            amount: Box<RawValue>,
+        }
+        #[derive(Deserialize)]
+        struct Model {
+            #[serde(rename = "TransactionId")]
+            transaction_id: u64,
+        }
+
+        const METHOD: &str = "refund";
+        let request = Request {
+            transaction_id,
+            amount: rubles(amount_kopecks),
+        };
+        let model: Option<Model> = self
+            .call(METHOD, "payments/refund", &request, Some(request_id))
+            .await?;
+        model
+            .map(|model| model.transaction_id)
+            .ok_or(Error::Decode {
+                method: METHOD,
+                source: serde::de::Error::missing_field("Model"),
+            })
     }
 
     /// Послать запрос методу `path` и разобрать `Model` ответа; `None` —
@@ -374,6 +480,7 @@ impl Client {
         method: &'static str,
         path: &str,
         body: &impl Serialize,
+        request_id: Option<&str>,
     ) -> Result<Option<T>, Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
@@ -389,11 +496,15 @@ impl Client {
             .base_url
             .join(path)
             .unwrap_or_else(|_| unreachable!("API paths are relative"));
-        let mut response = self
+        let mut request = self
             .http
             .post(url)
             .basic_auth(&self.public_id, Some(&self.api_secret))
-            .json(body)
+            .json(body);
+        if let Some(request_id) = request_id {
+            request = request.header("X-Request-ID", request_id);
+        }
+        let mut response = request
             .send()
             .await
             .map_err(|source| Error::Send { method, source })?;
@@ -432,6 +543,12 @@ impl Client {
             .transpose()
             .map_err(|source| Error::Decode { method, source })
     }
+}
+
+/// Рубли числом с копейками: `9490.00`, без потерь на `f64`.
+fn rubles(kopecks: u64) -> Box<RawValue> {
+    RawValue::from_string(format!("{}.{:02}", kopecks / 100, kopecks % 100))
+        .unwrap_or_else(|_| unreachable!("digits with a dot are a JSON number"))
 }
 
 /// Сверить подпись уведомления из заголовка `Content-HMAC` с телом запроса
